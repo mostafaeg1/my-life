@@ -1,134 +1,107 @@
-import { useCallback, useEffect, useState } from 'react'
-import { HABIT_COLORS, PROJECT_COLORS } from '../constants/projectColors'
+import { useCallback } from 'react'
+import { HABIT_COLORS } from '../constants/projectColors'
+import { fetchHabits, habitToRow, must } from '../lib/db'
+import { importLocalHabits } from '../lib/localImport'
+import { requireSupabase } from '../lib/supabase'
 import type { Habit } from '../types'
+import { useCloudState } from './useCloudState'
 
-const STORAGE_KEY = 'project-time-tracker-habits'
-
-interface HabitState {
-  habits: Habit[]
-}
-
-function loadState(): HabitState {
-  try {
-    const raw = localStorage.getItem(STORAGE_KEY)
-    if (!raw) {
-      return { habits: [] }
-    }
-
-    const parsed = JSON.parse(raw) as HabitState
-    return {
-      habits: (parsed.habits ?? []).map((habit) => ({
-        ...habit,
-        labels: habit.labels ?? [],
-        color: toHabitColor(habit.color),
-      })),
-    }
-  } catch {
-    return { habits: [] }
-  }
-}
-
-/** Habits saved before HABIT_COLORS existed use the brighter project palette; map them across. */
-function toHabitColor(color: string): string {
-  const index = PROJECT_COLORS.indexOf(color)
-  return index >= 0 ? HABIT_COLORS[index] : color
-}
-
-function saveState(state: HabitState) {
-  localStorage.setItem(STORAGE_KEY, JSON.stringify(state))
-}
+const EMPTY_HABITS: Habit[] = []
 
 function createId() {
   return crypto.randomUUID()
 }
 
-export function useHabits() {
-  const [state, setState] = useState<HabitState>(() => loadState())
+/** "Don't break the chain" habits for one signed-in user, stored in Supabase. */
+export function useHabits(userId: string) {
+  const loader = useCallback(async () => {
+    const remote = await fetchHabits()
+    if (!remote.length) return (await importLocalHabits(userId)) ?? remote
+    return remote
+  }, [userId])
 
-  useEffect(() => {
-    saveState(state)
-  }, [state])
+  const { state: habits, stateRef, status, syncError, dismissSyncError, commit, sync, reload } =
+    useCloudState<Habit[]>(EMPTY_HABITS, loader)
 
-  const addHabit = useCallback((name: string, labels: string[] = []) => {
-    const trimmed = name.trim()
-    if (!trimmed) return false
+  const addHabit = useCallback(
+    (name: string, labels: string[] = []) => {
+      const trimmed = name.trim()
+      if (!trimmed) return false
 
-    let added = false
+      const current = stateRef.current
+      if (current.some((habit) => habit.name.toLowerCase() === trimmed.toLowerCase())) return false
 
-    setState((current) => {
-      const exists = current.habits.some(
-        (habit) => habit.name.toLowerCase() === trimmed.toLowerCase(),
-      )
-      if (exists) return current
-
-      added = true
       const habit: Habit = {
         id: createId(),
         name: trimmed,
-        color: HABIT_COLORS[current.habits.length % HABIT_COLORS.length],
+        color: HABIT_COLORS[current.length % HABIT_COLORS.length],
         createdAt: new Date().toISOString(),
         completedDates: [],
         labels,
       }
 
-      return { habits: [habit, ...current.habits] }
-    })
+      commit([habit, ...current])
+      sync(async () => must(await requireSupabase().from('habits').insert(habitToRow(habit, userId))))
+      return true
+    },
+    [stateRef, commit, sync, userId],
+  )
 
-    return added
-  }, [])
+  const deleteHabit = useCallback(
+    (habitId: string) => {
+      commit(stateRef.current.filter((habit) => habit.id !== habitId))
+      sync(async () => must(await requireSupabase().from('habits').delete().eq('id', habitId)))
+    },
+    [stateRef, commit, sync],
+  )
 
-  const deleteHabit = useCallback((habitId: string) => {
-    setState((current) => ({
-      habits: current.habits.filter((habit) => habit.id !== habitId),
-    }))
-  }, [])
+  const toggleDate = useCallback(
+    (habitId: string, dateKey: string) => {
+      const habit = stateRef.current.find((item) => item.id === habitId)
+      if (!habit) return
 
-  const toggleDate = useCallback((habitId: string, dateKey: string) => {
-    setState((current) => ({
-      habits: current.habits.map((habit) => {
-        if (habit.id !== habitId) return habit
+      const completedDates = habit.completedDates.includes(dateKey)
+        ? habit.completedDates.filter((date) => date !== dateKey)
+        : [...habit.completedDates, dateKey]
 
-        const hasDate = habit.completedDates.includes(dateKey)
-        return {
-          ...habit,
-          completedDates: hasDate
-            ? habit.completedDates.filter((date) => date !== dateKey)
-            : [...habit.completedDates, dateKey],
-        }
-      }),
-    }))
-  }, [])
+      commit(stateRef.current.map((item) => (item.id === habitId ? { ...item, completedDates } : item)))
+      sync(async () =>
+        must(
+          await requireSupabase()
+            .from('habits')
+            .update({ completed_dates: completedDates })
+            .eq('id', habitId),
+        ),
+      )
+    },
+    [stateRef, commit, sync],
+  )
 
   const updateHabit = useCallback(
     (habitId: string, updates: Pick<Habit, 'name' | 'color' | 'labels'>) => {
       const trimmed = updates.name.trim()
       if (!trimmed) return false
 
-      let updated = false
+      const current = stateRef.current
+      const duplicate = current.some(
+        (habit) => habit.id !== habitId && habit.name.toLowerCase() === trimmed.toLowerCase(),
+      )
+      if (duplicate) return false
 
-      setState((current) => {
-        const duplicate = current.habits.some(
-          (habit) => habit.id !== habitId && habit.name.toLowerCase() === trimmed.toLowerCase(),
-        )
-        if (duplicate) return current
-
-        updated = true
-        return {
-          habits: current.habits.map((habit) =>
-            habit.id === habitId
-              ? { ...habit, name: trimmed, color: updates.color, labels: updates.labels }
-              : habit,
-          ),
-        }
-      })
-
-      return updated
+      const changes = { name: trimmed, color: updates.color, labels: updates.labels }
+      commit(current.map((habit) => (habit.id === habitId ? { ...habit, ...changes } : habit)))
+      sync(async () => must(await requireSupabase().from('habits').update(changes).eq('id', habitId)))
+      return true
     },
-    [],
+    [stateRef, commit, sync],
   )
 
   return {
-    habits: state.habits,
+    status,
+    syncError,
+    dismissSyncError,
+    reload,
+    habits,
     addHabit,
     deleteHabit,
     toggleDate,

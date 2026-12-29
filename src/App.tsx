@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useState, type ReactNode } from 'react'
 import { ConfirmDialog } from './components/ConfirmDialog'
 import { Dashboard } from './components/Dashboard'
 import { EditProjectDialog } from './components/EditProjectDialog'
@@ -7,18 +7,31 @@ import { HabitList } from './components/HabitList'
 import { Habits } from './components/Habits'
 import { ProjectList } from './components/ProjectList'
 import { PromptDialog } from './components/PromptDialog'
+import { AuthScreen, SetupScreen } from './components/AuthScreen'
+import { Logo } from './components/Logo'
+import { useAuth, type Account } from './hooks/useAuth'
 import { useHabits } from './hooks/useHabits'
 import { useTimeTracker } from './hooks/useTimeTracker'
 import { toDateKey } from './utils/habitDates'
 import { getAllLabels } from './utils/labels'
+import { hasSignedInBefore, isSupabaseConfigured } from './lib/supabase'
 import { elapsedSecondsSince, formatClock, formatDuration, formatToday, isToday } from './utils/time'
 import './App.css'
 
 type View = 'tracker' | 'habits'
 const DEFAULT_TITLE = 'My Life'
 
-function App() {
+interface MainAppProps {
+  account: Account
+  onSignOut: () => void
+}
+
+function MainApp({ account, onSignOut }: MainAppProps) {
   const {
+    status: trackerStatus,
+    syncError: trackerError,
+    dismissSyncError: dismissTrackerError,
+    reload: reloadTracker,
     projects,
     activeSession,
     sessions,
@@ -29,9 +42,19 @@ function App() {
     stopSession,
     cancelSession,
     getProject,
-  } = useTimeTracker()
+  } = useTimeTracker(account.id)
 
-  const { habits, addHabit, deleteHabit, toggleDate, updateHabit } = useHabits()
+  const {
+    status: habitsStatus,
+    syncError: habitsError,
+    dismissSyncError: dismissHabitsError,
+    reload: reloadHabits,
+    habits,
+    addHabit,
+    deleteHabit,
+    toggleDate,
+    updateHabit,
+  } = useHabits(account.id)
 
   const [view, setView] = useState<View>('tracker')
   const [selectedProjectId, setSelectedProjectId] = useState<string | null>(null)
@@ -133,6 +156,31 @@ function App() {
   const allLabels = useMemo(() => getAllLabels(projects), [projects])
   const todayKey = toDateKey(new Date())
   const habitsDoneToday = habits.filter((habit) => habit.completedDates.includes(todayKey)).length
+  const syncError = trackerError ?? habitsError
+
+  if (trackerStatus === 'loading' || habitsStatus === 'loading') {
+    return <StatusScreen title="Loading your data…" />
+  }
+
+  if (trackerStatus === 'error' || habitsStatus === 'error') {
+    return (
+      <StatusScreen title="We couldn't load your data" message={syncError ?? undefined}>
+        <button
+          type="button"
+          className="button button-primary"
+          onClick={() => {
+            if (trackerStatus === 'error') reloadTracker()
+            if (habitsStatus === 'error') reloadHabits()
+          }}
+        >
+          Try again
+        </button>
+        <button type="button" className="button button-secondary" onClick={onSignOut}>
+          Sign out
+        </button>
+      </StatusScreen>
+    )
+  }
 
   return (
     <div className="app-shell">
@@ -186,9 +234,39 @@ function App() {
             <HabitList habits={habits} />
           </div>
         )}
+
+        <div className="sidebar-account">
+          <span className="account-avatar" aria-hidden="true">
+            {account.name.trim().charAt(0).toUpperCase() || '?'}
+          </span>
+          <span className="account-info">
+            <span className="account-name" dir="auto">
+              {account.name}
+            </span>
+            <span className="account-email">{account.email}</span>
+          </span>
+          <button type="button" className="text-button account-sign-out" onClick={onSignOut}>
+            Sign out
+          </button>
+        </div>
       </aside>
 
       <div className="main-content">
+        {syncError ? (
+          <div className="sync-banner" role="alert">
+            <span>{syncError}</span>
+            <button
+              type="button"
+              className="text-button"
+              onClick={() => {
+                dismissTrackerError()
+                dismissHabitsError()
+              }}
+            >
+              Dismiss
+            </button>
+          </div>
+        ) : null}
         <header className="app-header">
           <div>
             <p className="eyebrow">My Life · {formatToday()}</p>
@@ -290,6 +368,55 @@ function App() {
       />
     </div>
   )
+}
+
+/** Full-page message used while loading and when something blocks the app. */
+function StatusScreen({
+  title,
+  message,
+  children,
+}: {
+  title: string
+  message?: string
+  children?: ReactNode
+}) {
+  return (
+    <div className="status-screen">
+      <Logo />
+      <div className="status-screen-body" role={children ? 'alert' : 'status'}>
+        {children ? null : <span className="status-spinner" aria-hidden="true" />}
+        <h1>{title}</h1>
+        {message ? <p>{message}</p> : null}
+        {children ? <div className="status-screen-actions">{children}</div> : null}
+      </div>
+    </div>
+  )
+}
+
+function App() {
+  const auth = useAuth()
+
+  if (!isSupabaseConfigured) return <SetupScreen />
+  if (auth.status === 'loading') return <StatusScreen title="Signing you in…" />
+
+  const actions = {
+    onSignIn: auth.signIn,
+    onSignUp: auth.signUp,
+    onResendConfirmation: auth.resendConfirmation,
+    onSendPasswordReset: auth.sendPasswordReset,
+    onUpdatePassword: auth.updatePassword,
+    onGoogle: auth.signInWithGoogle,
+  }
+
+  // A password-reset link signs the user in; ask for the new password before opening the app.
+  if (auth.isRecovery) return <AuthScreen key="recovery" initialMode="new-password" {...actions} />
+
+  if (auth.status === 'signed-out' || !auth.account) {
+    return <AuthScreen key="auth" initialMode={hasSignedInBefore() ? 'sign-in' : 'sign-up'} {...actions} />
+  }
+
+  // Keyed by user so nothing from one account's data survives into another's.
+  return <MainApp key={auth.account.id} account={auth.account} onSignOut={() => void auth.signOut()} />
 }
 
 export default App
