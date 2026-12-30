@@ -11,7 +11,7 @@ npm run lint      # run oxlint
 npm run preview   # preview the production build
 ```
 
-There is no test suite configured in this project.
+There is no test suite configured in this project. CI ([.github/workflows/ci.yml](.github/workflows/ci.yml)) runs `npm run lint` and `npm run build` on every pull request and every push to `main`; Netlify deploys `main` automatically and builds a preview for each PR.
 
 ## Supabase setup
 
